@@ -4,10 +4,23 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-bytes = "1.12.2"
 crc32fast = "1.5.6"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
+fastrand = "2.3"
+fjall = "3.0"
 hdrhistogram = "7.6.0"
 proptest = "1.12.0"
+redb = "5.0"
+rusqlite = { version = "0.43", features = ["bundled"] }
 tempfile = "3.27.0"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
+
+[[bench]]
+name = "kv_benchmark"
+harness = false
