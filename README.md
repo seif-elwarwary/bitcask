@@ -23,7 +23,13 @@ fn main() -> std::io::Result<()> {
 
 Open a database directory with one engine instance at a time. The engine supports point lookups and manual compaction. The other engines and SQL appear only in the benchmark harness.
 
+Use `write_batch()` with `WriteOp` to append multiple sets and deletes in order with one sync under `SyncPolicy::Always`. Recovery can apply a valid prefix of an interrupted batch. See the [storage performance RFC](docs/rfcs/0001-storage-performance.md) for an example and the durability contract.
+
+For repeated reads, pass the same `Vec<u8>` to `get_with_buffer()` and use the returned slice before the next lookup. The method reads and verifies each record and borrows the value from the caller's buffer.
+
 ## How storage works
+
+See the [storage internals RFC](docs/rfcs/0002-storage-internals.md) for a walkthrough of the log, index, read and write paths, recovery, and compaction.
 
 1. `set()` appends a record and updates the in-memory index. An overwrite leaves the previous record in the log. `delete()` appends a tombstone for an existing key and removes that key from the index.
 2. `get()` looks up the offset and length, reads the record at that offset, checks its checksum, and returns the value.
@@ -48,12 +54,12 @@ Records have a 21-byte header followed by the key and value. Multi-byte fields u
 
 | Policy | Write behavior |
 | --- | --- |
-| `SyncPolicy::Always` | Calls `File::sync_data()` after each appended record before returning success. |
+| `SyncPolicy::Always` | Calls `File::sync_data()` after each single-key mutation or nonempty batch before returning success. |
 | `SyncPolicy::None` | Leaves appended records to OS writeback. A hard reset can lose recent writes. |
 
 Both modes sync a newly created log and its directory entry. If `open()` creates directories along the path, it also syncs each new entry in its parent. Compaction syncs the replacement file and the directory in either mode.
 
-An append I/O error can leave a complete record in the log. An append I/O error or a directory-sync failure after compaction blocks further mutations on that handle. Drop and reopen the engine before writing again. Replay rebuilds the index from the valid records it finds.
+An append I/O error can leave complete records in the log. An append I/O error or a directory-sync failure after compaction blocks further mutations on that handle. Drop and reopen the engine before writing again. Replay rebuilds the index from the valid records it finds.
 
 ### Source layout
 
@@ -91,7 +97,8 @@ The release harness uses deterministic inputs, a single caller, 16-byte keys, an
 | Buffered writes | 50,000 single-key inserts without a per-insert durability sync |
 | Random point reads | 50,000 lookups against each engine's buffered-write dataset |
 | Bitcask cache-controlled reads | The same 2,000 lookups in warm and cache-controlled conditions |
-| Bitcask compaction | 5,000 keys written eight times, then 25% deleted. Reports time, bytes reclaimed, and live bytes copied per second. |
+| Bitcask batch writes | Batch sizes of 8 and 32 under both sync policies. Reports records per second and median batch completion time. |
+| Bitcask compaction | 50,000 keys written eight times, then 25% deleted. Reports reclaimed bytes, live copy throughput, and timings for copy and both syncs. |
 | Bitcask startup recovery | Logs of 10,000, 100,000, and 500,000 records. Reports median reopen time, records/s, and MiB/s over three opens per mode. |
 
 | Engine | Durable writes | Buffered writes |
@@ -103,4 +110,4 @@ The release harness uses deterministic inputs, a single caller, 16-byte keys, an
 
 On macOS, the cache-controlled workloads use fresh file clones and `F_NOCACHE`. They skip cold measurements if the temporary volume lacks clone support. On Linux, the harness requests page-cache eviction with `POSIX_FADV_DONTNEED` after syncing the log. It requests eviction after rebuilding the index for point reads and before replay for startup measurements. Later reads can warm pages again. These runs measure the effects of the cache controls on the tested system.
 
-Start by comparing Bitcask's durable and buffered write tails. A p99 of 5 ms means roughly 99% of measured operations finished within 5 ms. With 500 durable samples, p99.9 falls at the maximum, so p95 and p99 are more informative for that workload. The cross-engine results describe single-key operations with the listed settings. Batching and concurrent workloads would need separate measurements.
+Start by comparing Bitcask's durable and buffered write tails. A p99 of 5 ms means roughly 99% of measured operations finished within 5 ms. With 500 durable samples, p99.9 falls at the maximum, so p95 and p99 are more informative for that workload. The cross-engine results describe single-key operations with the listed settings. The batch benchmark measures calls with input ready and reports Bitcask's batch completion latency.

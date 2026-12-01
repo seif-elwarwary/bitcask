@@ -63,6 +63,12 @@ impl Entry {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        self.encode_into(&mut buf)?;
+        Ok(buf)
+    }
+
+    pub(crate) fn encode_into(&self, buf: &mut Vec<u8>) -> Result<u32> {
         let key_len = u32::try_from(self.key.len())
             .map_err(|_| Error::new(ErrorKind::InvalidInput, "key exceeds u32::MAX"))?;
         let val_len = u32::try_from(self.value.len())
@@ -73,10 +79,11 @@ impl Entry {
             .and_then(|n| n.checked_add(self.value.len()))
             .ok_or_else(|| Error::new(ErrorKind::InvalidData, "record length overflow"))?;
 
-        u32::try_from(total_len)
+        let record_len = u32::try_from(total_len)
             .map_err(|_| Error::new(ErrorKind::InvalidInput, "encoded record exceeds u32::MAX"))?;
 
-        let mut buf = Vec::with_capacity(total_len);
+        let start = buf.len();
+        buf.try_reserve(total_len).map_err(Error::other)?;
 
         buf.extend_from_slice(&[0u8; 4]);
         buf.extend_from_slice(&self.timestamp.to_le_bytes());
@@ -86,10 +93,10 @@ impl Entry {
         buf.extend_from_slice(&self.key);
         buf.extend_from_slice(&self.value);
 
-        let crc = crc32fast::hash(&buf[4..]);
-        buf[0..4].copy_from_slice(&crc.to_le_bytes());
+        let crc = crc32fast::hash(&buf[start + 4..]);
+        buf[start..start + 4].copy_from_slice(&crc.to_le_bytes());
 
-        Ok(buf)
+        Ok(record_len)
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {

@@ -1,4 +1,6 @@
-use bitcask_lab::{Bitcask, Entry, FLAG_STANDARD, FLAG_TOMBSTONE, HEADER_SIZE, SyncPolicy};
+use bitcask_lab::{
+    Bitcask, Entry, FLAG_STANDARD, FLAG_TOMBSTONE, HEADER_SIZE, SyncPolicy, WriteOp,
+};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -191,6 +193,47 @@ fn replay_applies_overwrites_and_deletes_only_at_complete_record_boundaries() {
             assert_eq!(fs::metadata(&path).unwrap().len(), len as u64);
         }
     }
+}
+
+#[test]
+fn interrupted_write_batch_replays_only_its_valid_prefix() {
+    let dir = TempDir::new().unwrap();
+    let mut db = Bitcask::open(dir.path(), SyncPolicy::Always).unwrap();
+    db.set(b"existing".to_vec(), b"value".to_vec()).unwrap();
+    db.write_batch([
+        WriteOp::Set {
+            key: b"first".to_vec(),
+            value: b"a".to_vec(),
+        },
+        WriteOp::Delete {
+            key: b"existing".to_vec(),
+        },
+        WriteOp::Set {
+            key: b"last".to_vec(),
+            value: b"b".to_vec(),
+        },
+    ])
+    .unwrap();
+    assert_eq!(db.get(b"existing").unwrap(), None);
+    assert_eq!(db.get(b"last").unwrap().as_deref(), Some(&b"b"[..]));
+    drop(db);
+
+    let log = OpenOptions::new()
+        .write(true)
+        .open(dir.path().join("data.log"))
+        .unwrap();
+    let valid_prefix = log.metadata().unwrap().len() - (HEADER_SIZE + b"last".len() + 1) as u64;
+    log.set_len(valid_prefix + HEADER_SIZE as u64).unwrap();
+    drop(log);
+
+    let db = Bitcask::open(dir.path(), SyncPolicy::Always).unwrap();
+    assert_eq!(db.get(b"existing").unwrap(), None);
+    assert_eq!(db.get(b"first").unwrap().as_deref(), Some(&b"a"[..]));
+    assert_eq!(db.get(b"last").unwrap(), None);
+    assert_eq!(
+        fs::metadata(dir.path().join("data.log")).unwrap().len(),
+        valid_prefix
+    );
 }
 
 #[test]

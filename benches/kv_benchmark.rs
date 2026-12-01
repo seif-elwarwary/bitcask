@@ -1,4 +1,4 @@
-use bitcask_lab::{Bitcask, HEADER_SIZE, SyncPolicy};
+use bitcask_lab::{Bitcask, HEADER_SIZE, SyncPolicy, WriteOp};
 use hdrhistogram::Histogram;
 use redb::{ReadableDatabase, ReadableTable};
 use std::fs;
@@ -11,10 +11,11 @@ use tempfile::TempDir;
 const KEY_SIZE: usize = 16;
 const VALUE_SIZE: usize = 256;
 const SYNC_WRITES: usize = 500;
+const BATCH_SYNC_WRITES: usize = 512;
 const BUFFERED_WRITES: usize = 50_000;
 const POINT_READS: usize = 50_000;
 const COLD_READS: usize = 2_000;
-const COMPACT_KEYS: usize = 5_000;
+const COMPACT_KEYS: usize = 50_000;
 const COMPACT_ROUNDS: usize = 8;
 const COMPACT_DELETE_EVERY: usize = 4;
 const RECOVERY_SIZES: [usize; 3] = [10_000, 100_000, 500_000];
@@ -137,6 +138,43 @@ fn check_bitcask(db: &Bitcask, (key, expected): &Pair) {
     assert_eq!(actual.as_slice(), expected);
 }
 
+fn bench_batches(data: &[Pair]) {
+    println!("\nBitcask write batches ({KEY_SIZE} B keys, {VALUE_SIZE} B values)");
+    println!(
+        "{:<15} {:>12} {:>12} {:>12} {:>12}",
+        "Policy", "Batch size", "Records", "Records/s", "Batch p50"
+    );
+    for (sync, data) in [(true, &data[..BATCH_SYNC_WRITES]), (false, data)] {
+        let label = if sync { "Always" } else { "None" };
+        for size in [8, 32] {
+            let dir = TempDir::new().unwrap();
+            let policy = if sync {
+                SyncPolicy::Always
+            } else {
+                SyncPolicy::None
+            };
+            let mut db = Bitcask::open(dir.path(), policy).unwrap();
+            let batches: Vec<_> = data.chunks(size).collect();
+            let result = measure(label, &batches, |batch| {
+                db.write_batch(batch.iter().map(|(key, value)| WriteOp::Set {
+                    key: key.to_vec(),
+                    value: value.to_vec(),
+                }))
+                .unwrap();
+            });
+            for pair in data {
+                check_bitcask(&db, pair);
+            }
+            println!(
+                "{label:<15} {size:>12} {:>12} {:>12.0} {:>12}",
+                data.len(),
+                data.len() as f64 / result.elapsed.as_secs_f64(),
+                format_ns(result.hist.value_at_quantile(0.5)),
+            );
+        }
+    }
+}
+
 fn compare_engines(data: &[Pair], sync: bool, indices: &[usize]) {
     let mut writes = Vec::new();
     let mut reads = Vec::new();
@@ -160,6 +198,16 @@ fn compare_engines(data: &[Pair], sync: bool, indices: &[usize]) {
         reads.push(measure_reads("Bitcask", data, indices, |pair| {
             check_bitcask(&bitcask, pair)
         }));
+        let mut buffer = Vec::new();
+        reads.push(measure_reads(
+            "Bitcask (reused buffer)",
+            data,
+            indices,
+            |(key, expected)| {
+                let actual = bitcask.get_with_buffer(key, &mut buffer).unwrap().unwrap();
+                assert_eq!(actual, expected);
+            },
+        ));
     }
 
     {
@@ -403,7 +451,7 @@ fn bench_compaction() {
     let log = dir.path().join("data.log");
     let before = fs::metadata(&log).unwrap().len();
     let start = Instant::now();
-    db.compact().unwrap();
+    let phases = db.compact_with_stats().unwrap();
     let elapsed = start.elapsed();
     let after = fs::metadata(&log).unwrap().len();
     assert_eq!(after, (live * (HEADER_SIZE + KEY_SIZE + VALUE_SIZE)) as u64);
@@ -432,6 +480,12 @@ fn bench_compaction() {
         reclaimed as f64 / before as f64 * 100.0,
         reclaimed as f64 / MIB / elapsed.as_secs_f64(),
         after as f64 / MIB / elapsed.as_secs_f64(),
+    );
+    println!(
+        "Copy {:.2} ms | file sync {:.2} ms | directory sync {:.2} ms",
+        phases.copy.as_secs_f64() * 1_000.0,
+        phases.file_sync.as_secs_f64() * 1_000.0,
+        phases.directory_sync.as_secs_f64() * 1_000.0,
     );
 }
 
@@ -520,6 +574,7 @@ fn main() {
     let indices: Vec<_> = (0..POINT_READS).map(|_| rng.usize(..data.len())).collect();
     compare_engines(&data[..SYNC_WRITES], true, &[]);
     compare_engines(&data, false, &indices);
+    bench_batches(&data);
     bench_compaction();
     bench_startup_recovery();
 }

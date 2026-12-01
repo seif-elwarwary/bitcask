@@ -81,15 +81,25 @@ impl Bitcask {
 
         {
             let mut reader = BufReader::with_capacity(REPLAY_BUFFER_SIZE, &reader);
-            let mut header = [0u8; HEADER_SIZE];
+            let mut split_header = [0u8; HEADER_SIZE];
             let mut frame = Vec::new();
 
             while last_valid_offset < file_len {
-                match reader.read_exact(&mut header) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+                let buffered = match reader.fill_buf() {
+                    Ok(bytes) => bytes,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(e) => return Err(e),
-                }
+                };
+                let (header, buffered) = if let Some(header) = buffered.first_chunk::<HEADER_SIZE>()
+                {
+                    (header, buffered)
+                } else {
+                    match reader.read_exact(&mut split_header) {
+                        Ok(()) => (&split_header, &[][..]),
+                        Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+                        Err(e) => return Err(e),
+                    }
+                };
 
                 let key_len = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
                 let val_len = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
@@ -113,23 +123,34 @@ impl Bitcask {
                     break;
                 }
 
-                let decoded = if total_len <= REPLAY_BUFFER_SIZE {
-                    frame.resize(total_len, 0);
-                    frame[..HEADER_SIZE].copy_from_slice(&header);
-                    match reader.read_exact(&mut frame[HEADER_SIZE..]) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
-                        Err(e) => return Err(e),
-                    }
-                    Entry::decode_key_and_flags(&frame).ok()
+                let decoded = if let Some(bytes) = buffered.get(..total_len) {
+                    let decoded = Entry::decode_key_and_flags(bytes).ok();
+                    reader.consume(total_len);
+                    decoded
                 } else {
-                    read_large_record_key(
-                        &mut reader,
-                        &header,
-                        key_len,
-                        total_len - HEADER_SIZE,
-                        last_valid_offset + HEADER_SIZE as u64,
-                    )?
+                    let header = *header;
+                    // A split header was already consumed by read_exact.
+                    if !buffered.is_empty() {
+                        reader.consume(HEADER_SIZE);
+                    }
+                    if total_len <= REPLAY_BUFFER_SIZE {
+                        frame.resize(total_len, 0);
+                        frame[..HEADER_SIZE].copy_from_slice(&header);
+                        match reader.read_exact(&mut frame[HEADER_SIZE..]) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+                            Err(e) => return Err(e),
+                        }
+                        Entry::decode_key_and_flags(&frame).ok()
+                    } else {
+                        read_large_record_key(
+                            &mut reader,
+                            &header,
+                            key_len,
+                            total_len - HEADER_SIZE,
+                            last_valid_offset + HEADER_SIZE as u64,
+                        )?
+                    }
                 };
 
                 let Some((key, flags)) = decoded else {
@@ -164,6 +185,7 @@ impl Bitcask {
             writer: file,
             reader,
             write_offset: last_valid_offset,
+            append_buffer: Vec::new(),
             key_dir,
             sync_policy,
             writes_blocked: false,
@@ -253,6 +275,39 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use tempfile::TempDir;
+
+    #[test]
+    fn replays_split_headers_and_payloads_and_truncates_a_corrupt_split_record() {
+        for bytes_left in [1, HEADER_SIZE + 1] {
+            let dir = TempDir::new().unwrap();
+            let mut db = Bitcask::open(dir.path(), SyncPolicy::None).unwrap();
+            let boundary = REPLAY_BUFFER_SIZE - bytes_left;
+            db.set(
+                b"first".to_vec(),
+                vec![1; boundary - HEADER_SIZE - b"first".len()],
+            )
+            .unwrap();
+            db.set(b"split".to_vec(), b"value".to_vec()).unwrap();
+            db.set(b"last".to_vec(), b"value".to_vec()).unwrap();
+            drop(db);
+
+            let db = Bitcask::open(dir.path(), SyncPolicy::None).unwrap();
+            assert_eq!(db.get(b"split").unwrap().as_deref(), Some(&b"value"[..]));
+            assert_eq!(db.get(b"last").unwrap().as_deref(), Some(&b"value"[..]));
+            drop(db);
+
+            let path = dir.path().join(LOG_FILE_NAME);
+            let file = OpenOptions::new().write(true).open(&path).unwrap();
+            let last_byte = boundary + HEADER_SIZE + b"split".len() + b"value".len() - 1;
+            file.write_all_at(b"x", last_byte as u64).unwrap();
+            drop(file);
+            let db = Bitcask::open(dir.path(), SyncPolicy::None).unwrap();
+            assert!(db.get(b"first").unwrap().is_some());
+            assert_eq!(db.get(b"split").unwrap(), None);
+            assert_eq!(db.get(b"last").unwrap(), None);
+            assert_eq!(fs::metadata(&path).unwrap().len(), boundary as u64);
+        }
+    }
 
     #[test]
     fn open_syncs_each_new_directory_link_and_the_log_entry() {
