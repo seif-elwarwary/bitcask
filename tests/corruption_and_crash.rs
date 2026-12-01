@@ -1,6 +1,6 @@
 use bitcask_lab::{Bitcask, Entry, FLAG_STANDARD, FLAG_TOMBSTONE, HEADER_SIZE, SyncPolicy};
 use std::fs::{self, OpenOptions};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 use tempfile::TempDir;
 
@@ -100,6 +100,47 @@ fn rejects_huge_corrupt_lengths_before_allocating() {
     fs::write(&path, bytes).unwrap();
 
     assert_tail_repaired(dir.path(), boundary);
+}
+
+#[test]
+fn streams_corrupt_record_within_file_bounds_and_truncates_it() {
+    let dir = TempDir::new().unwrap();
+    let boundary = seed_three_records(dir.path());
+    let path = dir.path().join("data.log");
+    let mut log = OpenOptions::new().append(true).open(&path).unwrap();
+    let claimed_key_len = 4 * 1024 * 1024u32;
+    let mut header = [0; HEADER_SIZE];
+    header[12..16].copy_from_slice(&claimed_key_len.to_le_bytes());
+    log.set_len(boundary).unwrap();
+    log.write_all(&header).unwrap();
+    // The claimed frame fits in the sparse log and must reach CRC validation.
+    log.set_len(boundary + HEADER_SIZE as u64 + u64::from(claimed_key_len))
+        .unwrap();
+    drop(log);
+
+    assert_tail_repaired(dir.path(), boundary);
+}
+
+#[test]
+fn replays_large_keys_values_and_tombstones_without_skipping_following_records() {
+    let dir = TempDir::new().unwrap();
+    let key = vec![b'k'; 300 * 1024];
+    let value = vec![b'v'; 600 * 1024];
+    let mut db = Bitcask::open(dir.path(), SyncPolicy::None).unwrap();
+    db.set(key.clone(), value.clone()).unwrap();
+    db.set(b"next".to_vec(), b"present".to_vec()).unwrap();
+    drop(db);
+
+    let mut db = Bitcask::open(dir.path(), SyncPolicy::None).unwrap();
+    assert_eq!(db.get(&key).unwrap(), Some(value));
+    assert_eq!(db.get(b"next").unwrap().as_deref(), Some(&b"present"[..]));
+    db.delete(key.clone()).unwrap();
+    db.set(b"last".to_vec(), b"present".to_vec()).unwrap();
+    drop(db);
+
+    let db = Bitcask::open(dir.path(), SyncPolicy::None).unwrap();
+    assert_eq!(db.get(&key).unwrap(), None);
+    assert_eq!(db.get(b"last").unwrap().as_deref(), Some(&b"present"[..]));
 }
 
 #[test]

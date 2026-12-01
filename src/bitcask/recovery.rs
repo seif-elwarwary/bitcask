@@ -1,13 +1,16 @@
 use super::{Bitcask, LOG_FILE_NAME, LogPointer, SyncPolicy, TEMP_LOG_FILE_NAME};
-use crate::entry::{Entry, FLAG_TOMBSTONE, HEADER_SIZE};
+use crate::entry::{Entry, FLAG_STANDARD, FLAG_TOMBSTONE, HEADER_SIZE};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, ErrorKind, Read, Result, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Result, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
+
+const REPLAY_BUFFER_SIZE: usize = 256 * 1024;
 
 impl Bitcask {
     pub fn open(dir: impl AsRef<Path>, sync_policy: SyncPolicy) -> Result<Self> {
-        Self::open_with_reader(dir.as_ref(), sync_policy, |_| Ok(()))
+        Self::open_inner(dir.as_ref(), sync_policy, |_| Ok(()), sync_directory)
     }
 
     /// Opens the database with `F_NOCACHE` enabled for log replay and point reads.
@@ -15,21 +18,34 @@ impl Bitcask {
     pub fn open_uncached(dir: impl AsRef<Path>, sync_policy: SyncPolicy) -> Result<Self> {
         use std::os::fd::AsRawFd;
 
-        Self::open_with_reader(dir.as_ref(), sync_policy, |reader| {
-            // SAFETY: The descriptor is live and F_NOCACHE expects an integer argument.
-            if unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_NOCACHE, 1 as libc::c_int) } == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        })
+        Self::open_inner(
+            dir.as_ref(),
+            sync_policy,
+            |reader| {
+                // SAFETY: The descriptor is live and F_NOCACHE expects an integer argument.
+                if unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_NOCACHE, 1 as libc::c_int) }
+                    == -1
+                {
+                    return Err(Error::last_os_error());
+                }
+                Ok(())
+            },
+            sync_directory,
+        )
     }
 
-    fn open_with_reader(
+    fn open_inner(
         dir: &Path,
         sync_policy: SyncPolicy,
         configure_reader: impl FnOnce(&File) -> Result<()>,
+        sync_directory: impl Fn(&Path) -> Result<()>,
     ) -> Result<Self> {
-        fs::create_dir_all(dir)?;
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        create_database_dir(dir, &sync_directory)?;
 
         // Clean up any leftover temp file from an interrupted compaction
         let tmp_path = dir.join(TEMP_LOG_FILE_NAME);
@@ -39,12 +55,23 @@ impl Bitcask {
         }
 
         let log_path = dir.join(LOG_FILE_NAME);
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&log_path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        let (mut file, created) = match options.open(&log_path) {
+            Ok(file) => (file, false),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                (options.create_new(true).open(&log_path)?, true)
+            }
+            Err(e) => return Err(e),
+        };
+        if created {
+            file.sync_all()?;
+        }
+        // A durable reopen also covers an earlier failure to sync a creation or rename.
+        if created || matches!(sync_policy, SyncPolicy::Always) {
+            sync_directory(dir)?;
+        }
+
         let reader = File::open(&log_path)?;
         configure_reader(&reader)?;
 
@@ -53,7 +80,7 @@ impl Bitcask {
         let mut last_valid_offset: u64 = 0;
 
         {
-            let mut reader = BufReader::with_capacity(256 * 1024, &reader);
+            let mut reader = BufReader::with_capacity(REPLAY_BUFFER_SIZE, &reader);
             let mut header = [0u8; HEADER_SIZE];
             let mut frame = Vec::new();
 
@@ -86,15 +113,26 @@ impl Bitcask {
                     break;
                 }
 
-                frame.resize(total_len, 0);
-                frame[..HEADER_SIZE].copy_from_slice(&header);
-                match reader.read_exact(&mut frame[HEADER_SIZE..]) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
-                    Err(e) => return Err(e),
-                }
+                let decoded = if total_len <= REPLAY_BUFFER_SIZE {
+                    frame.resize(total_len, 0);
+                    frame[..HEADER_SIZE].copy_from_slice(&header);
+                    match reader.read_exact(&mut frame[HEADER_SIZE..]) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+                        Err(e) => return Err(e),
+                    }
+                    Entry::decode_key_and_flags(&frame).ok()
+                } else {
+                    read_large_record_key(
+                        &mut reader,
+                        &header,
+                        key_len,
+                        total_len - HEADER_SIZE,
+                        last_valid_offset + HEADER_SIZE as u64,
+                    )?
+                };
 
-                let Ok((key, flags)) = Entry::decode_key_and_flags(&frame) else {
+                let Some((key, flags)) = decoded else {
                     break;
                 };
 
@@ -128,6 +166,153 @@ impl Bitcask {
             write_offset: last_valid_offset,
             key_dir,
             sync_policy,
+            writes_blocked: false,
         })
+    }
+}
+
+fn sync_directory(dir: &Path) -> Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+fn create_database_dir(dir: &Path, sync_directory: &impl Fn(&Path) -> Result<()>) -> Result<()> {
+    let missing = match fs::metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Ok(_) => return Err(ErrorKind::NotADirectory.into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => e,
+        Err(e) => return Err(e),
+    };
+    let Some(parent) = dir.parent() else {
+        return Err(missing);
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    if parent == dir {
+        return Err(missing);
+    }
+    create_database_dir(parent, sync_directory)?;
+    match fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.is_dir() => {
+            return sync_directory(parent);
+        }
+        Err(e) => return Err(e),
+    }
+    if let Err(e) = sync_directory(parent) {
+        let _ = fs::remove_dir(dir);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn read_large_record_key(
+    reader: &mut BufReader<&File>,
+    header: &[u8; HEADER_SIZE],
+    key_len: usize,
+    mut payload_len: usize,
+    key_offset: u64,
+) -> Result<Option<(Vec<u8>, u8)>> {
+    let flags = header[20];
+    if !matches!(flags, FLAG_STANDARD | FLAG_TOMBSTONE) {
+        return Ok(None);
+    }
+
+    // Validate untrusted lengths by hashing in chunks before allocating the key.
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&header[4..]);
+    while payload_len > 0 {
+        let bytes = match reader.fill_buf() {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let len = bytes.len().min(payload_len);
+        crc.update(&bytes[..len]);
+        reader.consume(len);
+        payload_len -= len;
+    }
+    let expected_crc = u32::from_le_bytes(header[..4].try_into().unwrap());
+    if crc.finalize() != expected_crc {
+        return Ok(None);
+    }
+
+    let mut key = Vec::new();
+    key.try_reserve_exact(key_len).map_err(Error::other)?;
+    key.resize(key_len, 0);
+    reader.get_ref().read_exact_at(&mut key, key_offset)?;
+    Ok(Some((key, flags)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use tempfile::TempDir;
+
+    #[test]
+    fn open_syncs_each_new_directory_link_and_the_log_entry() {
+        let root = TempDir::new().unwrap();
+        let parent = root.path().join("parent");
+        let db_dir = parent.join("database");
+        let expected = [
+            (root.path(), parent.as_path()),
+            (parent.as_path(), db_dir.as_path()),
+            (db_dir.as_path(), &db_dir.join(LOG_FILE_NAME)),
+        ];
+        let synced = RefCell::new(Vec::new());
+
+        Bitcask::open_inner(
+            &db_dir,
+            SyncPolicy::None,
+            |_| Ok(()),
+            |path| {
+                let mut synced = synced.borrow_mut();
+                let (directory, new_entry) = expected[synced.len()];
+                assert_eq!(path, directory);
+                assert!(new_entry.exists());
+                synced.push(path.to_path_buf());
+                sync_directory(path)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(synced.into_inner(), expected.map(|(path, _)| path));
+    }
+
+    #[test]
+    fn durable_reopen_retries_the_log_entry_sync_after_a_creation_error() {
+        let dir = TempDir::new().unwrap();
+        let result = Bitcask::open_inner(
+            dir.path(),
+            SyncPolicy::Always,
+            |_| Ok(()),
+            |path| {
+                assert!(path.join(LOG_FILE_NAME).is_file());
+                Err(Error::other("injected directory sync failure"))
+            },
+        );
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "injected directory sync failure"
+        );
+
+        let synced = RefCell::new(Vec::new());
+        let mut db = Bitcask::open_inner(
+            dir.path(),
+            SyncPolicy::Always,
+            |_| Ok(()),
+            |path| {
+                synced.borrow_mut().push(path.to_path_buf());
+                sync_directory(path)
+            },
+        )
+        .unwrap();
+        assert_eq!(synced.into_inner(), [dir.path()]);
+        db.set(b"key".to_vec(), b"value".to_vec()).unwrap();
     }
 }

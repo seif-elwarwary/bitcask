@@ -4,6 +4,7 @@ pub const HEADER_SIZE: usize = 21;
 pub const FLAG_STANDARD: u8 = 0x00;
 pub const FLAG_TOMBSTONE: u8 = 0x01;
 
+/// An on-disk record with an IEEE CRC32 over the header fields and payload.
 pub struct Entry {
     pub timestamp: u64,
     pub flags: u8,
