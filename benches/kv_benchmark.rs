@@ -191,9 +191,13 @@ fn compare_engines(data: &[Pair], sync: bool, indices: &[usize]) {
         bitcask_dir.path(),
         data,
         |(k, v)| {
-            bitcask.set(k.to_vec(), v.to_vec()).unwrap();
+            bitcask.set(k.as_slice(), v.as_slice()).unwrap();
         },
     ));
+    bitcask.flush().unwrap();
+    if let Some(last) = writes.last_mut() {
+        last.disk_bytes = Some(directory_bytes(bitcask_dir.path()));
+    }
     if !indices.is_empty() {
         reads.push(measure_reads("Bitcask", data, indices, |pair| {
             check_bitcask(&bitcask, pair)
@@ -392,6 +396,8 @@ fn sync_log(dir: &Path) {
 fn bench_cache_reads(dir: &Path, db: Bitcask, data: &[Pair]) {
     let mut rng = fastrand::Rng::with_seed(100);
     let indices: Vec<_> = (0..COLD_READS).map(|_| rng.usize(..data.len())).collect();
+    let mut db = db;
+    db.flush().unwrap();
     sync_log(dir);
     let warm = measure_reads("Bitcask (warm)", data, &indices, |pair| {
         check_bitcask(&db, pair)

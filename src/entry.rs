@@ -57,9 +57,13 @@ impl Entry {
     }
 
     pub fn decode_key_and_flags(buf: &[u8]) -> Result<(Vec<u8>, u8)> {
+        let (key, flags) = Self::decode_key_slice_and_flags(buf)?;
+        Ok((key.to_vec(), flags))
+    }
+
+    pub(crate) fn decode_key_slice_and_flags(buf: &[u8]) -> Result<(&[u8], u8)> {
         let (key_len, _, flags) = Self::verify_header_and_crc(buf)?;
-        let key = buf[HEADER_SIZE..HEADER_SIZE + key_len].to_vec();
-        Ok((key, flags))
+        Ok((&buf[HEADER_SIZE..HEADER_SIZE + key_len], flags))
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -69,14 +73,24 @@ impl Entry {
     }
 
     pub(crate) fn encode_into(&self, buf: &mut Vec<u8>) -> Result<u32> {
-        let key_len = u32::try_from(self.key.len())
+        Self::encode_parts_into(self.timestamp, self.flags, &self.key, &self.value, buf)
+    }
+
+    pub(crate) fn encode_parts_into(
+        timestamp: u64,
+        flags: u8,
+        key: &[u8],
+        value: &[u8],
+        buf: &mut Vec<u8>,
+    ) -> Result<u32> {
+        let key_len = u32::try_from(key.len())
             .map_err(|_| Error::new(ErrorKind::InvalidInput, "key exceeds u32::MAX"))?;
-        let val_len = u32::try_from(self.value.len())
+        let val_len = u32::try_from(value.len())
             .map_err(|_| Error::new(ErrorKind::InvalidInput, "value exceeds u32::MAX"))?;
 
         let total_len = HEADER_SIZE
-            .checked_add(self.key.len())
-            .and_then(|n| n.checked_add(self.value.len()))
+            .checked_add(key.len())
+            .and_then(|n| n.checked_add(value.len()))
             .ok_or_else(|| Error::new(ErrorKind::InvalidData, "record length overflow"))?;
 
         let record_len = u32::try_from(total_len)
@@ -86,12 +100,12 @@ impl Entry {
         buf.try_reserve(total_len).map_err(Error::other)?;
 
         buf.extend_from_slice(&[0u8; 4]);
-        buf.extend_from_slice(&self.timestamp.to_le_bytes());
+        buf.extend_from_slice(&timestamp.to_le_bytes());
         buf.extend_from_slice(&key_len.to_le_bytes());
         buf.extend_from_slice(&val_len.to_le_bytes());
-        buf.push(self.flags);
-        buf.extend_from_slice(&self.key);
-        buf.extend_from_slice(&self.value);
+        buf.push(flags);
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(value);
 
         let crc = crc32fast::hash(&buf[start + 4..]);
         buf[start..start + 4].copy_from_slice(&crc.to_le_bytes());

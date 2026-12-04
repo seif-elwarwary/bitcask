@@ -11,10 +11,10 @@ use bitcask_lab::{Bitcask, SyncPolicy};
 
 fn main() -> std::io::Result<()> {
     let mut db = Bitcask::open("./bitcask-data", SyncPolicy::Always)?;
-    db.set(b"greeting".to_vec(), b"hello".to_vec())?;
+    db.set(b"greeting", b"hello")?;
     assert_eq!(db.get(b"greeting")?.as_deref(), Some(&b"hello"[..]));
 
-    db.delete(b"greeting".to_vec())?;
+    db.delete(b"greeting")?;
     db.compact()?;
     assert_eq!(db.get(b"greeting")?, None);
     Ok(())
@@ -23,16 +23,16 @@ fn main() -> std::io::Result<()> {
 
 Open a database directory with one engine instance at a time. The engine supports point lookups and manual compaction. The other engines and SQL appear only in the benchmark harness.
 
-Use `write_batch()` with `WriteOp` to append multiple sets and deletes in order with one sync under `SyncPolicy::Always`. Recovery can apply a valid prefix of an interrupted batch. See the [storage performance RFC](docs/rfcs/0001-storage-performance.md) for an example and the durability contract.
+Use `write_batch()` with `WriteOp` to append multiple sets and deletes in order with one sync under `SyncPolicy::Always`. Recovery can apply a valid prefix of an interrupted batch. See the [Bitcask storage engine RFC](docs/rfcs/0001-bitcask-storage-engine.md) for the full design, durability contract, and benchmarks.
 
 For repeated reads, pass the same `Vec<u8>` to `get_with_buffer()` and use the returned slice before the next lookup. The method reads and verifies each record and borrows the value from the caller's buffer.
 
 ## How storage works
 
-See the [storage internals RFC](docs/rfcs/0002-storage-internals.md) for a walkthrough of the log, index, read and write paths, recovery, and compaction.
+See [RFC 0001 — Bitcask Storage Engine Architecture & Performance](docs/rfcs/0001-bitcask-storage-engine.md) for the complete specification of the log, index, buffered/durable write paths, memory-mapped read path, recovery, compaction, and cross-engine benchmarks.
 
-1. `set()` appends a record and updates the in-memory index. An overwrite leaves the previous record in the log. `delete()` appends a tombstone for an existing key and removes that key from the index.
-2. `get()` looks up the offset and length, reads the record at that offset, checks its checksum, and returns the value.
+1. `set()` appends a record and updates the in-memory `foldhash` index. Under `SyncPolicy::None`, writes are buffered in userspace (256 KiB) and flushed automatically, on `flush()`, before `compact()`, and on `Drop`. `delete()` appends a tombstone for an existing key and removes it from the index.
+2. `get()` / `get_with_buffer()` look up the offset and length, read from the unflushed write buffer or a read-only `mmap` of `data.log` (falling back to positioned I/O when unmapped or `open_uncached()`), verify the CRC32, and return the value.
 3. `open()` scans `data.log` in order and rebuilds the index. Large records are checked in chunks before allocating their keys. At the first incomplete or invalid record, replay truncates and syncs the log to the last valid boundary. This also discards any records after a corrupt frame.
 4. `compact()` copies the current live records into `data.log.tmp`, syncs the new file, then renames it over `data.log` and syncs the database directory. The engine switches its handles and index to the replacement file. On open, a leftover `data.log.tmp` is discarded.
 
@@ -55,7 +55,7 @@ Records have a 21-byte header followed by the key and value. Multi-byte fields u
 | Policy | Write behavior |
 | --- | --- |
 | `SyncPolicy::Always` | Calls `File::sync_data()` after each single-key mutation or nonempty batch before returning success. |
-| `SyncPolicy::None` | Leaves appended records to OS writeback. A hard reset can lose recent writes. |
+| `SyncPolicy::None` | Buffers writes in userspace (up to 256 KiB) and flushes to the OS without syncing; `flush()` and `Drop` flush pending bytes. A hard reset can lose recent writes. |
 
 Both modes sync a newly created log and its directory entry. If `open()` creates directories along the path, it also syncs each new entry in its parent. Compaction syncs the replacement file and the directory in either mode.
 
@@ -66,7 +66,8 @@ An append I/O error can leave complete records in the log. An append I/O error o
 | File | Responsibility |
 | --- | --- |
 | [src/lib.rs](src/lib.rs) | Public crate exports |
-| [src/bitcask.rs](src/bitcask.rs) | Engine state, index, reads, and appends |
+| [src/bitcask.rs](src/bitcask.rs) | Engine state, `foldhash` index, reads, buffered/synced appends, and preallocation |
+| [src/bitcask/mmap.rs](src/bitcask/mmap.rs) | Read-only `MAP_SHARED` mapping for syscall-free warm reads |
 | [src/entry.rs](src/entry.rs) | Binary record encoding and validation |
 | [src/bitcask/recovery.rs](src/bitcask/recovery.rs) | Directory setup, log replay, and tail repair |
 | [src/bitcask/compaction.rs](src/bitcask/compaction.rs) | Offline compaction and file replacement |

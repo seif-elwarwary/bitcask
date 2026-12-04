@@ -1,6 +1,5 @@
-use super::{Bitcask, LOG_FILE_NAME, LogPointer, SyncPolicy, TEMP_LOG_FILE_NAME};
+use super::{Bitcask, KeyDir, LOG_FILE_NAME, LogPointer, SyncPolicy, TEMP_LOG_FILE_NAME};
 use crate::entry::{Entry, FLAG_STANDARD, FLAG_TOMBSTONE, HEADER_SIZE};
-use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Result, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
@@ -10,7 +9,7 @@ const REPLAY_BUFFER_SIZE: usize = 256 * 1024;
 
 impl Bitcask {
     pub fn open(dir: impl AsRef<Path>, sync_policy: SyncPolicy) -> Result<Self> {
-        Self::open_inner(dir.as_ref(), sync_policy, |_| Ok(()), sync_directory)
+        Self::open_inner(dir.as_ref(), sync_policy, true, |_| Ok(()), sync_directory)
     }
 
     /// Opens the database with `F_NOCACHE` enabled for log replay and point reads.
@@ -21,6 +20,7 @@ impl Bitcask {
         Self::open_inner(
             dir.as_ref(),
             sync_policy,
+            false,
             |reader| {
                 // SAFETY: The descriptor is live and F_NOCACHE expects an integer argument.
                 if unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_NOCACHE, 1 as libc::c_int) }
@@ -37,6 +37,7 @@ impl Bitcask {
     fn open_inner(
         dir: &Path,
         sync_policy: SyncPolicy,
+        use_mmap: bool,
         configure_reader: impl FnOnce(&File) -> Result<()>,
         sync_directory: impl Fn(&Path) -> Result<()>,
     ) -> Result<Self> {
@@ -76,7 +77,7 @@ impl Bitcask {
         configure_reader(&reader)?;
 
         let file_len = file.metadata()?.len();
-        let mut key_dir = HashMap::new();
+        let mut key_dir = KeyDir::default();
         let mut last_valid_offset: u64 = 0;
 
         {
@@ -123,10 +124,17 @@ impl Bitcask {
                     break;
                 }
 
-                let decoded = if let Some(bytes) = buffered.get(..total_len) {
-                    let decoded = Entry::decode_key_and_flags(bytes).ok();
+                let ptr = LogPointer {
+                    offset: last_valid_offset,
+                    len: record_len,
+                };
+
+                if let Some(bytes) = buffered.get(..total_len) {
+                    let Ok((key, flags)) = Entry::decode_key_slice_and_flags(bytes) else {
+                        break;
+                    };
+                    apply_replay_update(&mut key_dir, key, flags, ptr);
                     reader.consume(total_len);
-                    decoded
                 } else {
                     let header = *header;
                     // A split header was already consumed by read_exact.
@@ -141,32 +149,27 @@ impl Bitcask {
                             Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
                             Err(e) => return Err(e),
                         }
-                        Entry::decode_key_and_flags(&frame).ok()
+                        let Ok((key, flags)) = Entry::decode_key_slice_and_flags(&frame) else {
+                            break;
+                        };
+                        apply_replay_update(&mut key_dir, key, flags, ptr);
                     } else {
-                        read_large_record_key(
+                        let Some((key, flags)) = read_large_record_key(
                             &mut reader,
                             &header,
                             key_len,
                             total_len - HEADER_SIZE,
                             last_valid_offset + HEADER_SIZE as u64,
                         )?
+                        else {
+                            break;
+                        };
+                        if flags == FLAG_TOMBSTONE {
+                            key_dir.remove(key.as_slice());
+                        } else {
+                            key_dir.insert(key.into_boxed_slice(), ptr);
+                        }
                     }
-                };
-
-                let Some((key, flags)) = decoded else {
-                    break;
-                };
-
-                if flags == FLAG_TOMBSTONE {
-                    key_dir.remove(&key);
-                } else {
-                    key_dir.insert(
-                        key,
-                        LogPointer {
-                            offset: last_valid_offset,
-                            len: record_len,
-                        },
-                    );
                 }
 
                 last_valid_offset = next_offset;
@@ -180,16 +183,32 @@ impl Bitcask {
 
         file.seek(SeekFrom::Start(last_valid_offset))?;
 
-        Ok(Self {
+        let mut db = Self {
             dir: dir.to_path_buf(),
             writer: file,
             reader,
             write_offset: last_valid_offset,
-            append_buffer: Vec::new(),
+            flushed_offset: last_valid_offset,
+            preallocated_offset: last_valid_offset,
+            write_buffer: Vec::new(),
             key_dir,
             sync_policy,
             writes_blocked: false,
-        })
+            use_mmap,
+            read_map: None,
+        };
+        db.refresh_read_map();
+        Ok(db)
+    }
+}
+
+fn apply_replay_update(key_dir: &mut KeyDir, key: &[u8], flags: u8, ptr: LogPointer) {
+    if flags == FLAG_TOMBSTONE {
+        key_dir.remove(key);
+    } else if let Some(existing) = key_dir.get_mut(key) {
+        *existing = ptr;
+    } else {
+        key_dir.insert(key.into(), ptr);
     }
 }
 
@@ -324,6 +343,7 @@ mod tests {
         Bitcask::open_inner(
             &db_dir,
             SyncPolicy::None,
+            true,
             |_| Ok(()),
             |path| {
                 let mut synced = synced.borrow_mut();
@@ -345,6 +365,7 @@ mod tests {
         let result = Bitcask::open_inner(
             dir.path(),
             SyncPolicy::Always,
+            true,
             |_| Ok(()),
             |path| {
                 assert!(path.join(LOG_FILE_NAME).is_file());
@@ -360,6 +381,7 @@ mod tests {
         let mut db = Bitcask::open_inner(
             dir.path(),
             SyncPolicy::Always,
+            true,
             |_| Ok(()),
             |path| {
                 synced.borrow_mut().push(path.to_path_buf());

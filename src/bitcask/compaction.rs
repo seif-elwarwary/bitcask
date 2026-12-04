@@ -33,6 +33,7 @@ impl Bitcask {
         sync_directory: impl FnOnce(&File) -> Result<()>,
     ) -> Result<CompactionStats> {
         self.ensure_writable()?;
+        self.flush()?;
         let live_path = self.dir.join(LOG_FILE_NAME);
         let tmp_path = self.dir.join(TEMP_LOG_FILE_NAME);
 
@@ -93,6 +94,9 @@ impl Bitcask {
             new_offset += u64::from(ptr.len);
         }
         self.write_offset = new_offset;
+        self.flushed_offset = new_offset;
+        self.preallocated_offset = new_offset;
+        self.refresh_read_map();
 
         let directory_sync_start = Instant::now();
         if let Err(e) = sync_directory(&directory) {
@@ -127,6 +131,7 @@ mod tests {
         let skipped_end = db.write_offset as usize;
         db.set(b"c".to_vec(), b"live".to_vec()).unwrap();
         db.set(b"a".to_vec(), b"live".to_vec()).unwrap();
+        db.flush().unwrap();
         let original = fs::read(&path).unwrap();
 
         db.compact().unwrap();

@@ -46,6 +46,7 @@ dependencies = [
  "crc32fast",
  "fastrand",
  "fjall",
+ "foldhash",
  "hdrhistogram",
  "libc",
  "proptest",
